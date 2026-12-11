@@ -126,12 +126,17 @@ async function buildStretch(s) {
   for (const e of tr.edges) {
     const seg = pts.slice(e.begin_shape_index, e.end_shape_index + 1).map(p => [p[1], p[0]]);
     if (seg.length < 2) continue;
-    let line = turf.lineString(seg);
+    // Valhalla blocks any edge a polygon touches, and the public server caps total
+    // polygon vertices at 100. So use one tiny triangle on each edge's midpoint.
+    const line = turf.lineString(seg);
     const len = turf.length(line, { units: 'meters' });
-    const trim = Math.min(6, len * 0.25);
-    if (len - 2 * trim > 1) line = turf.lineSliceAlong(line, trim, len - trim, { units: 'meters' });
-    const poly = turf.buffer(line, 4, { units: 'meters', steps: 4 });
-    polys.push(poly.geometry.coordinates[0]);       // ring of [lon,lat]
+    const [x, y] = turf.along(line, len / 2, { units: 'meters' }).geometry.coordinates;
+    const dy = 2 / 111320, dx = dy / Math.cos(y * Math.PI / 180);
+    polys.push([[x - dx, y - dy], [x + dx, y - dy], [x, y + dy], [x - dx, y - dy]]);
+  }
+  const used = stretches.filter(o => o !== s).reduce((n, o) => n + o.polys.length * 4, 0);
+  if (used + polys.length * 4 > 100) {
+    throw new Error(`Too many road pieces (${polys.length} here, limit ~25 total on public server). Pick closer points.`);
   }
   s.polys = polys;
   if (s.line) map.removeLayer(s.line);
