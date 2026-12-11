@@ -31,7 +31,7 @@
   <div class="modes">
     <button data-mode="start" class="active">Start</button>
     <button data-mode="end">End</button>
-    <button data-mode="avoid" class="avoid">Avoid</button>
+    <button data-mode="avoid" class="avoid">Block A→B</button>
   </div>
   <select id="costing">
     <option value="auto">Car</option>
@@ -44,12 +44,14 @@
   <div class="row"><button id="clear">Clear all</button></div>
   <div id="info"></div>
   <div id="err"></div>
-  <div class="hint">Pick mode, click map. Click avoid marker to remove. Route re-computes automatically.</div>
+  <div class="hint">Block A→B: click 2 points on a road. The road between them is blocked. Click the red line to remove. Route re-computes automatically.</div>
 </div>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@turf/turf@6.5.0/turf.min.js"></script>
 <script>
-const VALHALLA = 'https://valhalla1.openstreetmap.de/route';
+const BASE = 'https://valhalla1.openstreetmap.de';
+const VALHALLA = BASE + '/route';
 
 const map = L.map('map').setView([48.8566, 2.3522], 14);
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -65,7 +67,8 @@ const ICONS = { start: icon('#188038'), end: icon('#1a73e8'), avoid: icon('#d930
 
 let mode = 'start';
 let start = null, end = null;      // {marker}
-let avoids = [];                   // [{marker}]
+let stretches = [];                // blocked road stretches {ma, mb, line, polys}
+let pendingA = null;               // first marker of a stretch being placed
 let routeLine = null;
 let reqId = 0;
 
@@ -75,12 +78,66 @@ document.querySelectorAll('.modes button').forEach(b => {
     document.querySelectorAll('.modes button').forEach(x => x.classList.toggle('active', x === b));
   };
 });
-document.getElementById('costing').onchange = route;
+document.getElementById('costing').onchange = async () => {
+  // road network differs per travel mode: rebuild blocked stretches
+  setInfo('Updating blocked roads...', '');
+  for (const s of stretches) { try { await buildStretch(s); } catch (e) { setInfo('', e.message); } }
+  route();
+};
 document.getElementById('clear').onclick = () => {
-  [start, end, ...avoids].forEach(p => p && map.removeLayer(p.marker));
-  start = end = null; avoids = [];
+  [start, end].forEach(p => p && map.removeLayer(p.marker));
+  stretches.forEach(removeStretchLayers);
+  if (pendingA) map.removeLayer(pendingA);
+  start = end = pendingA = null; stretches = [];
   clearRoute(); setInfo('', '');
 };
+
+function removeStretchLayers(s) {
+  [s.ma, s.mb, s.line].forEach(l => l && map.removeLayer(l));
+}
+function removeStretch(s) {
+  removeStretchLayers(s);
+  stretches = stretches.filter(x => x !== s);
+  route();
+}
+const llm = m => ({ lat: m.getLatLng().lat, lon: m.getLatLng().lng });
+const costingNow = () => document.getElementById('costing').value;
+
+async function post(path, body) {
+  const res = await fetch(BASE + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Valhalla error ' + res.status);
+  return data;
+}
+
+// Build blocked stretch: route A->B, split into road edges, make a thin polygon over
+// the interior of each edge (ends trimmed so side streets at intersections stay open).
+async function buildStretch(s) {
+  const costing = costingNow();
+  const r = await post('/route', { locations: [llm(s.ma), llm(s.mb)], costing });
+  const tr = await post('/trace_attributes', {
+    encoded_polyline: r.trip.legs[0].shape, costing, shape_match: 'map_snap',
+    filters: { attributes: ['edge.begin_shape_index', 'edge.end_shape_index', 'shape'], action: 'include' }
+  });
+  const pts = decodePolyline6(tr.shape);            // [lat,lng]
+  const polys = [];
+  for (const e of tr.edges) {
+    const seg = pts.slice(e.begin_shape_index, e.end_shape_index + 1).map(p => [p[1], p[0]]);
+    if (seg.length < 2) continue;
+    let line = turf.lineString(seg);
+    const len = turf.length(line, { units: 'meters' });
+    const trim = Math.min(6, len * 0.25);
+    if (len - 2 * trim > 1) line = turf.lineSliceAlong(line, trim, len - trim, { units: 'meters' });
+    const poly = turf.buffer(line, 4, { units: 'meters', steps: 4 });
+    polys.push(poly.geometry.coordinates[0]);       // ring of [lon,lat]
+  }
+  s.polys = polys;
+  if (s.line) map.removeLayer(s.line);
+  s.line = L.polyline(pts, { color: '#d93025', weight: 8, opacity: 0.6 }).addTo(map);
+  s.line.on('click', ev => { L.DomEvent.stopPropagation(ev); removeStretch(s); });
+}
 
 // Traffic overlay (TomTom flow tiles, live). Key kept in localStorage only.
 let trafficLayer = null;
@@ -120,7 +177,7 @@ document.getElementById('locate').onclick = () => {
   }, err => setInfo('', 'Location failed: ' + err.message), { enableHighAccuracy: true, timeout: 10000 });
 };
 
-map.on('click', e => {
+map.on('click', async e => {
   if (mode === 'start') {
     if (start) map.removeLayer(start.marker);
     start = { marker: L.marker(e.latlng, { icon: ICONS.start }).addTo(map) };
@@ -128,14 +185,23 @@ map.on('click', e => {
     if (end) map.removeLayer(end.marker);
     end = { marker: L.marker(e.latlng, { icon: ICONS.end }).addTo(map) };
   } else {
-    const p = { marker: L.marker(e.latlng, { icon: ICONS.avoid }).addTo(map) };
-    p.marker.on('click', ev => {
-      L.DomEvent.stopPropagation(ev);
-      map.removeLayer(p.marker);
-      avoids = avoids.filter(a => a !== p);
-      route();
-    });
-    avoids.push(p);
+    if (!pendingA) {
+      pendingA = L.marker(e.latlng, { icon: ICONS.avoid }).addTo(map);
+      setInfo('Click 2nd point on the road to block', '');
+      return;
+    }
+    const s = { ma: pendingA, mb: L.marker(e.latlng, { icon: ICONS.avoid }).addTo(map), line: null, polys: [] };
+    pendingA = null;
+    setInfo('Finding road between points...', '');
+    try {
+      await buildStretch(s);
+      stretches.push(s);
+      [s.ma, s.mb].forEach(m => m.on('click', ev => { L.DomEvent.stopPropagation(ev); removeStretch(s); }));
+    } catch (err) {
+      removeStretchLayers(s);
+      setInfo('', 'Block failed: ' + err.message);
+      return;
+    }
   }
   route();
 });
@@ -153,7 +219,7 @@ async function route() {
   const body = {
     locations: [ll(start), ll(end)],
     costing: document.getElementById('costing').value,
-    exclude_locations: avoids.map(ll),
+    exclude_polygons: stretches.flatMap(s => s.polys),
     directions_options: { units: 'kilometers' }
   };
   setInfo('Routing...', '');
