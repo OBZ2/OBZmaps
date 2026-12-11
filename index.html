@@ -136,7 +136,7 @@ async function buildStretch(s) {
   }
   const used = stretches.filter(o => o !== s).reduce((n, o) => n + o.polys.length * 4, 0);
   if (used + polys.length * 4 > 100) {
-    throw new Error(`Too many road pieces (${polys.length} here, limit ~25 total on public server). Pick closer points.`);
+    throw new Error(`Public server allows 25 road pieces total. This stretch needs ${polys.length}, other blocks already use ${used / 4}. Remove a block (click red line) or pick closer points.`);
   }
   s.polys = polys;
   if (s.line) map.removeLayer(s.line);
